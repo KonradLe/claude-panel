@@ -49,20 +49,42 @@ let backoffUntil = 0;
 let backoffMs = 0;
 const BACKOFF_MAX = 30 * 60 * 1000;
 
-// Odpytuje API o zuzycie. Token czytamy z pliku PRZY KAZDYM wywolaniu, zeby
-// samo podchwycic odswiezenie, gdy Claude Code go wymieni. Nigdzie go nie
-// kopiujemy, nie logujemy i nie zwracamy w /api/state.
+// Token OAuth czytamy PRZY KAZDYM wywolaniu, zeby samo podchwycic
+// odswiezenie, gdy Claude Code go wymieni. Windows/Linux trzyma go w pliku,
+// macOS w Keychain (Claude Code nie tworzy tam .credentials.json).
+// Nigdzie go nie kopiujemy, nie logujemy i nie zwracamy w /api/state.
+function readToken() {
+  return new Promise((resolve) => {
+    let cred;
+    try {
+      cred = JSON.parse(fs.readFileSync(CREDS, 'utf8'));
+    } catch (e) {
+      if (process.platform !== 'darwin') {
+        return resolve({ error: 'brak pliku poswiadczen' });
+      }
+      // Pierwszy odczyt pokazuje systemowy monit Keychain - "Always Allow"
+      // zalatwia sprawe raz na zawsze.
+      return execFile('security',
+        ['find-generic-password', '-s', 'Claude Code-credentials', '-w'],
+        (err, stdout) => {
+          if (err) return resolve({ error: 'brak dostepu do Keychain' });
+          try {
+            const c = JSON.parse(stdout);
+            resolve({ token: c.claudeAiOauth && c.claudeAiOauth.accessToken });
+          } catch (e2) {
+            resolve({ error: 'nieoczekiwany format wpisu Keychain' });
+          }
+        });
+    }
+    resolve({ token: cred.claudeAiOauth && cred.claudeAiOauth.accessToken });
+  });
+}
+
 async function pollLiveUsage() {
   if (!LIVE_ENABLED) return;
   if (Date.now() < backoffUntil) return;
-  let token;
-  try {
-    const cred = JSON.parse(fs.readFileSync(CREDS, 'utf8'));
-    token = cred.claudeAiOauth && cred.claudeAiOauth.accessToken;
-  } catch (e) {
-    liveError = 'brak pliku poswiadczen';
-    return;
-  }
+  const { token, error } = await readToken();
+  if (error) { liveError = error; return; }
   if (!token) { liveError = 'brak tokenu'; return; }
 
   try {
@@ -264,8 +286,8 @@ function ingest(file) {
 function decodeProject(filePath) {
   const rel = path.relative(PROJECTS, filePath);
   const top = rel.split(path.sep)[0] || '';
-  let s = top.replace(/^[A-Za-z]--/, '')        // "c--"          -> ""
-             .replace(/^Users-[^-]+-?/, '');    // "Users-<nazwa>-" -> ""
+  let s = top.replace(/^[A-Za-z]--/, '')        // Windows: "c--"            -> ""
+             .replace(/^-?Users-[^-]+-?/, '');  // "(-)Users-<nazwa>-" -> "" (macOS ma wiodacy "-")
   return s ? s.replace(/-/g, ' ') : 'katalog domowy';
 }
 
@@ -328,10 +350,17 @@ function refresh() {
 }
 
 function countProcesses() {
-  execFile('tasklist', ['/FI', 'IMAGENAME eq claude.exe', '/FO', 'CSV', '/NH'], { windowsHide: true }, (err, stdout) => {
-    if (err) return;
-    procCount = (stdout.match(/^"claude\.exe"/gim) || []).length;
-  });
+  if (process.platform === 'win32') {
+    execFile('tasklist', ['/FI', 'IMAGENAME eq claude.exe', '/FO', 'CSV', '/NH'], { windowsHide: true }, (err, stdout) => {
+      if (err) return;
+      procCount = (stdout.match(/^"claude\.exe"/gim) || []).length;
+    });
+  } else {
+    execFile('pgrep', ['-x', 'claude'], (err, stdout) => {
+      // pgrep konczy sie kodem 1, gdy nic nie znalazl - to nie blad
+      procCount = err ? 0 : stdout.split('\n').filter(Boolean).length;
+    });
+  }
 }
 
 // ---------------------------------------------------------------- agregacja
