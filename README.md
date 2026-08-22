@@ -28,8 +28,10 @@ for your decision.
 - **Active sessions by name** — your custom session titles (or AI-generated
   ones), with a blinking status dot: green = working, steady dim = finished,
   blue = **waiting for your input** (requires hooks, see below).
-- **Token counters** — output tokens in the current 5-hour window and for the
-  scoped model over 7 days, computed locally from your transcripts.
+- **Token counters** — output tokens in the current 5-hour window, and a
+  **7-day split by model** (stacked share bar + legend: Opus / Sonnet / Fable
+  …), computed locally from your transcripts. These stay accurate even when
+  the limits reading goes stale, because they never touch the API.
 
 Everything runs locally. Your OAuth token is read from your own
 `~/.claude/.credentials.json` at request time, is never stored or logged, and

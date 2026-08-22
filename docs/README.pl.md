@@ -20,8 +20,15 @@ Stan sygnalizuje kropka:
 | **błękitna, miga** (+ błękitna nazwa) | **czeka na Twoją decyzję** |
 | przygaszona zieleń, świeci | sesja skończyła |
 
-**Tokeny** wyjściowe w oknie 5h i Fable w 7 dniach — na dole, bo zmieniają
-się wolno.
+**Tokeny** wyjściowe w oknie 5h, a pod spodem **podział na modele w 7 dniach**
+— pasek udziałów i legenda (Opus / Sonnet / Fable…). Na dole, bo zmieniają się
+wolno. Liczone lokalnie z transkryptów, więc zostają aktualne nawet wtedy, gdy
+odczyt limitów się zestarzeje.
+
+> Wcześniej stał tu licznik modelu objętego limitem per-model. Konta bez
+> takiego limitu nie dostają z API nazwy modelu, więc wiersz szukał klucza
+> `"model"`, nie znajdował go i pokazywał **0** przy realnych milionach
+> tokenów.
 
 ---
 

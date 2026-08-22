@@ -31,7 +31,7 @@ LANGS = {
         "limit5h": "LIMIT 5H", "weekly": "TYDZIEN", "sessions": "SESJE",
         "wait1": "CLAUDE CZEKA NA CIEBIE", "waitN": "%d SESJE CZEKAJA",
         "none": "nic nie pracuje", "more": "+%d dalszych", "na": "brak",
-        "tok5": "tokeny out / 5h", "tok7": "%s out / 7 dni",
+        "tok5": "tokeny out / 5h", "models7": "modele out / 7 dni",
         "reset_now": "reset lada moment", "reset_dh": "reset za %dd %dh",
         "reset_hm": "reset za %dh %02dm", "reset_m": "reset za %d min",
         "stale_hdr": "DANE SPRZED %s",
@@ -40,7 +40,7 @@ LANGS = {
         "limit5h": "5H LIMIT", "weekly": "WEEKLY", "sessions": "SESSIONS",
         "wait1": "CLAUDE IS WAITING FOR YOU", "waitN": "%d SESSIONS WAITING",
         "none": "nothing running", "more": "+%d more", "na": "n/a",
-        "tok5": "out tokens / 5h", "tok7": "%s out / 7 days",
+        "tok5": "out tokens / 5h", "models7": "models out / 7 days",
         "reset_now": "resets any moment", "reset_dh": "resets in %dd %dh",
         "reset_hm": "resets in %dh %02dm", "reset_m": "resets in %d min",
         "stale_hdr": "DATA IS %s OLD",
@@ -68,6 +68,21 @@ FABLE = (192, 132, 252)
 TRACK = (24, 33, 48)
 WAIT  = (56, 189, 248)   # blekit - sesja czeka na Twoja decyzje
 STALE_COL = (108, 122, 140)   # odczyt sprzed dawna - nie udajemy, ze jest swiezy
+
+# Staly kolor na model - ten sam odcien w pasku udzialow i w legendzie.
+# Nazwy przychodza juz skrocone z serwera (prettyModel).
+MODEL_COLS = {
+    "Fable": FABLE,
+    "Opus 5": ACC,
+    "Opus 4.8": (99, 140, 235),
+    "Opus": ACC,
+    "Sonnet": OK,
+    "Haiku": WARN,
+}
+
+
+def model_color(name):
+    return MODEL_COLS.get(name, DIM)
 
 # Pas naglowka nalezacy WYLACZNIE do stworka. Baza rysuje tu czyste tlo,
 # diff go ignoruje - jedynym pisarzem jest animacja.
@@ -273,6 +288,7 @@ def block(d, y, h, label, lim, col_override=None, stale=False):
 
 
 FOOTER_ROW_H = 26
+MODELS_ROW_H = 50     # etykieta + pasek udzialow + legenda
 SESS_ROW_H = 27
 DOT_BOX = 16          # kwadrat odswiezany przy miganiu
 DONE = (30, 95, 80)   # sesja skonczona - swieci, ale nie miga
@@ -301,6 +317,46 @@ def state_style(state):
 def footer_row(d, y, k, v, vcol=TXT):
     d.text((14, y), k, font=f_small, fill=DIM)
     d.text((W - 14, y - 2), v, font=f_mid, fill=vcol, anchor="ra")
+
+
+def models_row(d, y, models):
+    """Podzial tokenow wyjsciowych na modele w oknie 7 dni: pasek udzialow
+    i legenda.
+
+    Wczesniej stal tu licznik modelu objetego limitem per-model. Konta bez
+    takiego limitu (a wiec i bez nazwy modelu z API) trafialy na klucz
+    "model", ktorego w danych nie ma - i wiersz pokazywal 0 przy realnych
+    milionach tokenow."""
+    items = sorted((((n, (v or {}).get("out", 0)) for n, v in (models or {}).items())),
+                   key=lambda kv: -kv[1])
+    items = [(n, o) for n, o in items if o > 0]
+
+    d.text((14, y), T["models7"], font=f_small, fill=DIM)
+    if not items:
+        d.text((W - 14, y - 2), T["na"], font=f_mid, fill=DIM, anchor="ra")
+        return
+    total = sum(o for _, o in items)
+    d.text((W - 14, y - 2), fmt(total), font=f_mid, fill=TXT, anchor="ra")
+
+    # pasek udzialow: ostatni segment dobija do prawej krawedzi, zeby
+    # zaokraglenia nie zostawialy szpary
+    bx, bw, by = 14, W - 28, y + 19
+    x = bx
+    for i, (n, o) in enumerate(items):
+        seg = (bx + bw - x) if i == len(items) - 1 else max(2, int(bw * o / total))
+        d.rectangle([x, by, x + seg - 1, by + 8], fill=model_color(n))
+        x += seg
+
+    # legenda: tyle pozycji, ile faktycznie miesci sie w szerokosci
+    lx, ly = 14, y + 29
+    for n, o in items:
+        txt = "%s %s" % (n, fmt(o))
+        need = 10 + f_tiny.getlength(txt)
+        if lx + need > W - 14:
+            break
+        d.rectangle([lx, ly + 3, lx + 5, ly + 9], fill=model_color(n))
+        d.text((lx + 10, ly), txt, font=f_tiny, fill=DIM)
+        lx += need + 10
 
 
 def draw(s, phase=True):
@@ -363,7 +419,7 @@ def draw(s, phase=True):
         y += 42
 
     # ---- stopka zakotwiczona na DOLE ----
-    foot_h = 12 + 2 * FOOTER_ROW_H
+    foot_h = 12 + FOOTER_ROW_H + MODELS_ROW_H
     foot_y = H - foot_h
 
     # ---- trzy limity ----
@@ -418,15 +474,12 @@ def draw(s, phase=True):
     # ---- stopka: tokeny ----
     w5 = s.get("window5h") or {}
     w7 = s.get("window7d") or {}
-    # tokeny modelu z limitem scoped - nazwa z API, nie zaszyta na sztywno
-    sc_disp = (sc or {}).get("name") or "model"
-    sc_tok = (w7.get("models") or {}).get(sc_disp, {}).get("out", 0)
 
     d.line([(14, foot_y), (W - 14, foot_y)], fill=LINE, width=1)
     fy = foot_y + 12
     footer_row(d, fy, T["tok5"], fmt(w5.get("out")))
     fy += FOOTER_ROW_H
-    footer_row(d, fy, T["tok7"] % sc_disp, fmt(sc_tok), FABLE)
+    models_row(d, fy, w7.get("models"))
 
     global LAST_DOTS
     LAST_DOTS = dots
