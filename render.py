@@ -34,6 +34,7 @@ LANGS = {
         "tok5": "tokeny out / 5h", "tok7": "%s out / 7 dni",
         "reset_now": "reset lada moment", "reset_dh": "reset za %dd %dh",
         "reset_hm": "reset za %dh %02dm", "reset_m": "reset za %d min",
+        "stale_hdr": "DANE SPRZED %s",
     },
     "en": {
         "limit5h": "5H LIMIT", "weekly": "WEEKLY", "sessions": "SESSIONS",
@@ -42,6 +43,7 @@ LANGS = {
         "tok5": "out tokens / 5h", "tok7": "%s out / 7 days",
         "reset_now": "resets any moment", "reset_dh": "resets in %dd %dh",
         "reset_hm": "resets in %dh %02dm", "reset_m": "resets in %d min",
+        "stale_hdr": "DATA IS %s OLD",
     },
 }
 T = LANGS["pl"]   # ustawiane w main() z --lang / PANEL_LANG
@@ -65,6 +67,7 @@ ACC   = (122, 162, 255)
 FABLE = (192, 132, 252)
 TRACK = (24, 33, 48)
 WAIT  = (56, 189, 248)   # blekit - sesja czeka na Twoja decyzje
+STALE_COL = (108, 122, 140)   # odczyt sprzed dawna - nie udajemy, ze jest swiezy
 
 # Pas naglowka nalezacy WYLACZNIE do stworka. Baza rysuje tu czyste tlo,
 # diff go ignoruje - jedynym pisarzem jest animacja.
@@ -235,16 +238,33 @@ def bar(d, x, y, w, h, pct, col):
         d.ellipse([x, y, x + h, y + h], fill=col)
 
 
-def block(d, y, h, label, lim, col_override=None):
+def age_text(ms):
+    """Wiek odczytu w skrocie: 47s / 12min / 3h."""
+    if ms is None:
+        return "?"
+    sec = ms / 1000
+    if sec < 90:
+        return "%ds" % sec
+    if sec < 5400:
+        return "%dmin" % (sec / 60)
+    return "%.0fh" % (sec / 3600)
+
+
+def block(d, y, h, label, lim, col_override=None, stale=False):
     """Jeden limit: etykieta i reset po lewej, duzy procent po prawej,
-    pasek u dolu."""
+    pasek u dolu.
+
+    Przy nieaktualnym odczycie CALY blok gasnie (wiek stoi na pasku pod
+    naglowkiem). Duza cyfra wyglada tak samo pewnie niezaleznie od tego, czy
+    ma sekunde, czy godzine - a godzinny odczyt potrafil sie mylic o 33
+    punkty: panel pokazywal 32%, konto bylo na 65%."""
     if not lim or lim.get("percent") is None:
         d.text((14, y + 6), label, font=f_label, fill=DIM)
         d.text((W - 14, y + 6), T["na"], font=f_small, fill=DIM, anchor="ra")
         return
     pct = lim["percent"]
-    col = col_override or color_for(pct)
-    d.text((14, y + 2), label, font=f_label, fill=TXT)
+    col = STALE_COL if stale else (col_override or color_for(pct))
+    d.text((14, y + 2), label, font=f_label, fill=TXT if not stale else DIM)
     d.text((W - 14, y - 4), "%d%%" % pct, font=f_pct, fill=col, anchor="ra")
     t = until(lim.get("resetsAt"))
     if t:
@@ -298,13 +318,9 @@ def draw(s, phase=True):
 
     # Wiek danych limitowych - w naglowku obok zegara.
     age = lim.get("ageMs")
-    if age is None:
-        age_txt, age_col = "?", WARN
-    else:
-        sec = age / 1000
-        age_txt = ("%ds" % sec if sec < 90 else
-                   "%dmin" % (sec / 60) if sec < 5400 else "%.0fh" % (sec / 3600))
-        age_col = WARN if (lim.get("liveError") or sec > 5400) else DIM
+    stale = bool(lim.get("stale"))
+    age_txt = age_text(age)
+    age_col = WARN if (stale or lim.get("liveError")) else DIM
 
     # ---- naglowek: strefa stworka + zegar ----
     d.text((W - 14, 14), datetime.fromtimestamp(s["now"] / 1000).strftime("%H:%M"),
@@ -320,6 +336,14 @@ def draw(s, phase=True):
         msg = T["waitN"] % len(waiting) if len(waiting) > 1 else T["wait1"]
         d.text((W // 2, y + 19), msg, font=f_mid, fill=(190, 230, 253), anchor="mm")
         y += 46
+
+    # ---- pasek: odczyt limitow nieaktualny ----
+    if stale:
+        d.rounded_rectangle([10, y, W - 10, y + 30], radius=8,
+                            fill=(44, 32, 10), outline=WARN)
+        d.text((W // 2, y + 15), T["stale_hdr"] % age_text(age),
+               font=f_mid, fill=(253, 224, 165), anchor="mm")
+        y += 38
 
     # ---- pasek krytyczny (najgorszy limit >=85%) ----
     sc = lim.get("scoped")
@@ -346,9 +370,9 @@ def draw(s, phase=True):
     need_sess = 26 + 2 * SESS_ROW_H
     blk = max(50, min(58, (foot_y - y - need_sess) // 3))
 
-    block(d, y, blk, T["limit5h"], lim.get("session"));    y += blk
-    block(d, y, blk, T["weekly"],  lim.get("weekly"), ACC); y += blk
-    block(d, y, blk, sc_name,      sc, FABLE);             y += blk
+    block(d, y, blk, T["limit5h"], lim.get("session"), stale=stale);    y += blk
+    block(d, y, blk, T["weekly"],  lim.get("weekly"), ACC, stale=stale); y += blk
+    block(d, y, blk, sc_name,      sc, FABLE, stale=stale);             y += blk
 
     # ---- sesje: zabieraja wszystko az do stopki ----
     ses = s.get("sessions") or []

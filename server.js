@@ -15,7 +15,10 @@ const CREDS = path.join(HOME, '.claude', '.credentials.json');
 // Ten sam endpoint, ktory wola Claude Code. Bez tego limity odswiezaly sie
 // dopiero, gdy klient sam po nie siegnal - bywalo, ze co dwie godziny.
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
-const LIVE_POLL_MS = Number(process.env.PANEL_USAGE_POLL_MS) || 2 * 60 * 1000;
+// Endpoint jest wspolny dla wszystkich klientow tego konta (kazdy Claude
+// Code na kazdej maszynie + ten panel), wiec latwo o 429. Trzy minuty w
+// zupelnosci wystarczaja: okno 5h rusza sie o ~1% na kilka minut pracy.
+const LIVE_POLL_MS = Number(process.env.PANEL_USAGE_POLL_MS) || 3 * 60 * 1000;
 const LIVE_ENABLED = process.env.PANEL_NO_API !== '1';
 
 // Ostatni udany odczyt z API trzymamy takze na dysku. Bez tego restart
@@ -52,13 +55,32 @@ let lastAccount = null;
 
 // Endpoint ma wlasny limit czestotliwosci i potrafi odpowiedziec 429.
 // Po odmowie odczekujemy coraz dluzej, zamiast dobijac sie w kolko.
+//
+// Gorna granica jest NISKA celowo. Przy 30 minutach jedno pechowe 429 tuz po
+// pauzie odnawialo ja na nastepne 30 minut i panel potrafil pokazywac godzine
+// stary odczyt (32% przy realnych 59%) - z pelna pewnoscia siebie, bo duza
+// cyfra wyglada tak samo swiezo jak zawsze. Odrzucone zapytanie kosztuje
+// serwer tyle co nic, nieaktualny procent kosztuje zaufanie do calego panelu.
 let backoffUntil = 0;
 let backoffMs = 0;
-const BACKOFF_MAX = 30 * 60 * 1000;
+const BACKOFF_MAX = 10 * 60 * 1000;
+
+// Po tym czasie odczyt przestaje uchodzic za biezacy - klienci maja go
+// wtedy pokazac jako przyblizenie, nie jako stan faktyczny.
+const STALE_MS = Math.max(8 * 60 * 1000, LIVE_POLL_MS * 3);
 
 // Odpytuje API o zuzycie. Token czytamy z pliku PRZY KAZDYM wywolaniu, zeby
 // samo podchwycic odswiezenie, gdy Claude Code go wymieni. Nigdzie go nie
 // kopiujemy, nie logujemy i nie zwracamy w /api/state.
+// Retry-After bywa liczba sekund albo data HTTP - oba warianty sa legalne.
+function retryAfterMs(header) {
+  if (!header) return null;
+  const secs = Number(header);
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+  const at = Date.parse(header);
+  return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
+}
+
 async function pollLiveUsage() {
   if (!LIVE_ENABLED) return;
   if (Date.now() < backoffUntil) return;
@@ -83,9 +105,13 @@ async function pollLiveUsage() {
       signal: ctl,
     });
     if (r.status === 429) {
-      backoffMs = Math.min(backoffMs ? backoffMs * 2 : LIVE_POLL_MS, BACKOFF_MAX);
+      // Gdy serwer sam mowi, kiedy wrocic - sluchamy go zamiast zgadywac.
+      const ra = retryAfterMs(r.headers.get('retry-after'));
+      backoffMs = ra !== null
+        ? Math.min(ra, BACKOFF_MAX)
+        : Math.min(backoffMs ? backoffMs * 2 : LIVE_POLL_MS, BACKOFF_MAX);
       backoffUntil = Date.now() + backoffMs;
-      liveError = 'HTTP 429 - pauza ' + Math.round(backoffMs / 60000) + ' min';
+      liveError = 'HTTP 429 - pauza ' + Math.max(1, Math.round(backoffMs / 60000)) + ' min';
       return;
     }
     if (!r.ok) {
@@ -122,9 +148,14 @@ function mapUtilization(u, fetchedAtMs, source) {
       byKind[l.kind] = l;
     }
   }
+  const ageMs = fetchedAtMs ? Date.now() - fetchedAtMs : null;
   return {
     fetchedAtMs,
-    ageMs: fetchedAtMs ? Date.now() - fetchedAtMs : null,
+    ageMs,
+    // Panel ma prawo pokazac stary odczyt, ale nie ma prawa udawac, ze jest
+    // swiezy - to samo pole czytaja i ekran, i dashboard.
+    stale: ageMs === null || ageMs > STALE_MS,
+    staleAfterMs: STALE_MS,
     source,
     liveError,
     session: pick(byKind.session, u.five_hour),

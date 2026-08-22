@@ -94,6 +94,31 @@ Zapasowo panel czyta `cachedUsageUtilization` z `~/.claude.json`. Wygrywa
 zawsze **świeższy** odczyt, nie źródło. Panel pokazuje wiek danych i ich
 pochodzenie („API" albo „plik").
 
+**Uwaga: pod Linuksem tej zapasowej ścieżki NIE MA** — klient nie zapisuje tam
+`cachedUsageUtilization`, więc zostaje samo odpytywanie API. Tym bardziej
+liczy się to, co niżej.
+
+**Limity są per KONTO, nie per maszyna.** Zużycie z drugiego komputera i ze
+zdalnego serwera ląduje w tych samych procentach — i każdy z tych klientów
+odpytuje ten sam endpoint, więc łatwiej o `429`.
+
+**Nieaktualny odczyt musi być widoczny.** Zdarzyło się na żywo: panel pokazywał
+`32%`, konto było na `65%`. Odczyt miał godzinę, bo jedno `429` tuż po
+zakończonej pauzie odnawiało backoff na kolejne 30 minut (stary `BACKOFF_MAX`),
+a duża cyfra wygląda tak samo pewnie niezależnie od wieku. Zmiany:
+
+- `Retry-After` z odpowiedzi ma pierwszeństwo przed zgadywaniem,
+- `BACKOFF_MAX` 30 min → **10 min** (odrzucone zapytanie kosztuje serwer tyle
+  co nic, nieaktualny procent kosztuje zaufanie do panelu),
+- domyślne odpytywanie 2 min → **3 min**, żeby tych 429 było mniej,
+- serwer wystawia w `/api/state` pole `stale` (odczyt starszy niż
+  `max(8 min, 3 × interwał)`), a **ekran i dashboard czytają to samo pole**:
+  bursztynowy pasek „DANE SPRZED n min", wygaszony blok limitów, wiek
+  w nagłówku na bursztynowo.
+
+Liczniki tokenów na dole zostają jasne — liczone są lokalnie z transkryptów
+i są aktualne niezależnie od API.
+
 **Sesje i tokeny** — z transkryptów w `~/.claude/projects/**/*.jsonl`,
 czytanych przyrostowo (serwer pamięta, ile bajtów już przeczytał).
 Podkatalogi `subagents/` i `workflows/` należą do sesji-rodzica i doklejają
@@ -176,7 +201,7 @@ kończy pętlę między zapisami, w praktyce w ~100 ms.
 |---|---|
 | `PANEL_PORT` | port serwera (domyślnie 4747) |
 | `PANEL_BIND` | adres nasłuchu (domyślnie `127.0.0.1`; `0.0.0.0` = dostęp z sieci) |
-| `PANEL_USAGE_POLL_MS` | częstotliwość odpytywania API (domyślnie 120000) |
+| `PANEL_USAGE_POLL_MS` | częstotliwość odpytywania API (domyślnie 180000) |
 | `PANEL_NO_API=1` | wyłącza odpytywanie API, zostaje samo czytanie pliku |
 | `PANEL_LANG` | język ekranu (`pl` / `en`) |
 

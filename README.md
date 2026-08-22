@@ -21,7 +21,10 @@ for your decision.
 - **Official rate limits** — the 5-hour window, the weekly limit and the
   per-model weekly limit (if your plan has one), in percent with reset
   countdowns. These come from the same endpoint the Claude Code client uses —
-  no estimating.
+  no estimating. Limits are **per account, not per machine**: usage from every
+  computer and remote server you are logged in on lands in the same numbers.
+  When the reading goes stale the panel says so instead of showing it as
+  current (see below).
 - **Active sessions by name** — your custom session titles (or AI-generated
   ones), with a blinking status dot: green = working, steady dim = finished,
   blue = **waiting for your input** (requires hooks, see below).
@@ -149,7 +152,7 @@ connect, but the screen shows garbage until then). Two clean ways:
 |---|---|---|
 | `PANEL_PORT` | `4747` | HTTP port |
 | `PANEL_BIND` | `127.0.0.1` | set `0.0.0.0` to allow LAN access (e.g. a wall tablet) — note the API exposes session titles, project paths and your account name, and `/api/hook` accepts unauthenticated POSTs from anything that can reach the port |
-| `PANEL_USAGE_POLL_MS` | `120000` | how often to poll the usage API (429-backoff built in) |
+| `PANEL_USAGE_POLL_MS` | `180000` | how often to poll the usage API (429-backoff built in, honours `Retry-After`) |
 | `PANEL_NO_API` | – | set `1` to skip the API and rely on Claude Code's cached limits only |
 
 `render.py` flags: `--serial AUTO|COMx|/dev/ttyACMx`, `--interval` (data refresh, s),
@@ -158,6 +161,25 @@ connect, but the screen shows garbage until then). Two clean ways:
 
 The browser dashboard has its own PL/EN toggle in the header (persisted in
 localStorage).
+
+### When the numbers look stale
+
+The usage endpoint is shared by every Claude Code client on your account, so a
+busy account can get `429 Too Many Requests` — and then the panel has nothing
+fresh to show. Rather than presenting an old percentage as if it were current,
+it marks it:
+
+- an amber **DATA IS n min OLD** bar above the limits,
+- the whole limits block dimmed, on the screen and in the browser,
+- the age in the header, in amber.
+
+The token counters at the bottom stay bright either way — those are computed
+locally from your transcripts and are always current.
+
+The panel polls every 3 minutes, honours `Retry-After`, and caps its 429
+backoff at 10 minutes. If you keep seeing the stale bar, raise
+`PANEL_USAGE_POLL_MS` (fewer requests means fewer rejections) — the reading
+will be a little older, but it will keep arriving.
 
 ## "Waiting for you" alerts (optional)
 
