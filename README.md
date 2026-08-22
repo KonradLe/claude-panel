@@ -33,6 +33,11 @@ Everything runs locally. Your OAuth token is read from your own
 is only ever sent to `api.anthropic.com` — the panel plugs into *your* Claude
 automatically because it reads *your* machine's Claude Code data.
 
+The server listens on loopback only and refuses requests carrying a foreign
+`Host` header (that is what stops a web page from reaching it via DNS
+rebinding) or a cross-site `Origin`/`Sec-Fetch-Site`, so a page you happen to
+have open cannot read your session titles or post fake hook alerts.
+
 ## Hardware
 
 Any **Turing Smart Screen 3.5"** or "USBMonitor" clone (USB ID `1A86:5722`,
@@ -50,14 +55,18 @@ and open `http://127.0.0.1:4747`.
 
 ## Requirements
 
-- Windows 10/11
+- Windows 10/11, or Linux (developed and tested on Ubuntu)
 - [Claude Code](https://claude.com/claude-code) installed and logged in
   (subscription/OAuth login; the limits gauges need `~/.claude/.credentials.json`)
 - Node.js 18+
 - Python 3.10+ with `Pillow` and `pyserial`:
   `pip install Pillow pyserial`
+- Linux only: membership in the `dialout` group, so the USB screen's serial
+  port is readable (`sudo usermod -aG dialout $USER`, then log out and back in)
 
 ## Install
+
+**Windows**
 
 ```bat
 git clone https://github.com/KonradLe/claude-panel.git
@@ -68,6 +77,20 @@ install.bat
 `install.bat` checks Node/Python, installs the two Python packages, offers to
 add the panel to Windows autostart and starts it. That's the whole setup.
 
+**Linux**
+
+```bash
+git clone https://github.com/KonradLe/claude-panel.git
+cd claude-panel
+./install.sh
+```
+
+`install.sh` does the same: checks Node/Python, installs `Pillow` and
+`pyserial` (falling back to `python3-pil` / `python3-serial` when pip refuses
+under PEP 668), checks your access to the screen's serial port, and offers to
+install two **systemd user services** — `claude-panel-server` and
+`claude-panel-screen` — that start with your session and restart on failure.
+
 **The USB screen can be plugged in at any time** — before or after install.
 It's auto-detected by its hardware signature and reconnects by itself after
 being unplugged (the loop retries in the background). The browser dashboard
@@ -75,14 +98,17 @@ works without the screen at all.
 
 ## Manual start
 
-```bat
-:: 1. data server + browser dashboard
+```bash
+# 1. data server + browser dashboard
 node server.js
-:: -> http://127.0.0.1:4747
+# -> http://127.0.0.1:4747
 
-:: 2. (optional) the USB screen, auto-detected by hardware signature
-python render.py --serial AUTO
+# 2. (optional) the USB screen, auto-detected by hardware signature
+python3 render.py --serial AUTO      # python render.py on Windows
 ```
+
+`python3 turing.py --list` prints every serial port and marks the one that
+looks like the screen — the first thing to run when it is not picked up.
 
 ### Autostart (Windows)
 
@@ -91,20 +117,42 @@ python render.py --serial AUTO
 (`run-server.bat`, `run-screen.bat`) hidden; each restarts its process 5 s
 after a crash.
 
-**To stop the screen loop, create a `stop.flag` file in the project folder** —
-never kill the python process mid-transmission (a hard kill can desync the
-screen's command parser; the loop resyncs on reconnect, but the flag is clean).
+### Autostart (Linux)
+
+`install.sh` sets this up for you. By hand:
+
+```bash
+systemctl --user enable --now claude-panel-server claude-panel-screen
+systemctl --user stop claude-panel-screen        # clean stop, see below
+journalctl --user -u claude-panel-screen -f      # logs
+sudo loginctl enable-linger $USER                # keep running without a login session
+```
+
+Without systemd, `./panel-start.sh` launches `run-server.sh` and
+`run-screen.sh` in the background; each restarts its process 5 s after a crash
+and logs to `logs/`.
+
+### Stopping the screen loop cleanly
+
+Never *hard*-kill the python process mid-transmission: `kill -9` in the middle
+of a bitmap desyncs the screen's command parser (the loop resyncs on the next
+connect, but the screen shows garbage until then). Two clean ways:
+
+- create a `stop.flag` file in the project folder, or
+- send `SIGTERM` — plain `kill`, `systemctl --user stop`, Ctrl+C. The loop
+  finishes the frame it is on and exits between writes. A second signal
+  terminates immediately.
 
 ## Configuration
 
 | Env var | Default | Meaning |
 |---|---|---|
 | `PANEL_PORT` | `4747` | HTTP port |
-| `PANEL_BIND` | `127.0.0.1` | set `0.0.0.0` to allow LAN access (e.g. a wall tablet) — note the API exposes session titles and accepts unauthenticated hook POSTs |
+| `PANEL_BIND` | `127.0.0.1` | set `0.0.0.0` to allow LAN access (e.g. a wall tablet) — note the API exposes session titles, project paths and your account name, and `/api/hook` accepts unauthenticated POSTs from anything that can reach the port |
 | `PANEL_USAGE_POLL_MS` | `120000` | how often to poll the usage API (429-backoff built in) |
 | `PANEL_NO_API` | – | set `1` to skip the API and rely on Claude Code's cached limits only |
 
-`render.py` flags: `--serial AUTO|COMx`, `--interval` (data refresh, s),
+`render.py` flags: `--serial AUTO|COMx|/dev/ttyACMx`, `--interval` (data refresh, s),
 `--tick` (mascot animation step, s), `--brightness 0-100`,
 `--lang pl|en` (screen language, also via `PANEL_LANG`).
 
@@ -119,10 +167,13 @@ The blue state needs Claude Code hooks. Add to `~/.claude/settings.json`
 ```json
 "hooks": {
   "Notification": [
-    { "hooks": [ { "type": "command", "command": "curl.exe -s -m 2 -X POST -H \"Content-Type: application/json\" --data-binary @- http://127.0.0.1:4747/api/hook" } ] }
+    { "hooks": [ { "type": "command", "command": "curl -s -m 2 -X POST -H \"Content-Type: application/json\" --data-binary @- http://127.0.0.1:4747/api/hook" } ] }
   ]
 }
 ```
+
+On Windows use `curl.exe` instead of `curl` (plain `curl` there is a
+PowerShell alias for `Invoke-WebRequest`, which takes different flags).
 
 `-m 2` matters: if the panel is down, curl gives up after 2 s instead of
 blocking Claude Code.

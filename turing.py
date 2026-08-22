@@ -8,6 +8,7 @@ Protokol wg mathoudebine/turing-smart-screen-python (MIT).
   python turing.py --port COM5 --image plik.png
 """
 import argparse
+import os
 import sys
 import time
 
@@ -32,17 +33,42 @@ NATIVE_W, NATIVE_H = 320, 480
 
 
 def auto_detect():
-    """Znajduje port ekranu po sygnaturze sprzetowej. Numer COM potrafi sie
-    zmienic po przelogowaniu USB, wiec nie polegamy na wpisanym na sztywno."""
+    """Znajduje port ekranu po sygnaturze sprzetowej. Nazwa urzadzenia
+    potrafi sie zmienic po przelogowaniu USB (COM5 -> COM7, ttyACM0 ->
+    ttyACM1), wiec nie polegamy na wpisanej na sztywno.
+
+    Ten sam ekran opisywany jest inaczej na kazdym systemie:
+      Windows: "USB VID_1A86&PID_5722 ..."
+      Linux:   "USB VID:PID=1A86:5722 SER=USB35INCHIPSV2 ..."
+    stad porownanie na znormalizowanym napisie, a nie na jednym wzorcu."""
     try:
         from serial.tools import list_ports
     except ImportError:
         return None
     for p in list_ports.comports():
         hw = ((p.hwid or "") + " " + (p.description or "")).upper()
-        if "USB35INCHIPSV2" in hw or ("VID_1A86" in hw and "PID_5722" in hw):
+        flat = hw.replace(":", "").replace("&", "").replace("=", "")
+        if "USB35INCHIPSV2" in hw:
+            return p.device
+        if "1A865722" in flat or ("VID_1A86" in hw and "PID_5722" in hw):
             return p.device
     return None
+
+
+def port_hint(port, err):
+    """Podpowiedz do najczestszej przyczyny bledu otwarcia portu."""
+    txt = str(err).lower()
+    if "permission" in txt or "denied" in txt:
+        if os.name == "posix":
+            return ("  brak uprawnien do %s - dodaj sie do grupy dialout:\n"
+                    "    sudo usermod -aG dialout $USER\n"
+                    "  i przeloguj sie (albo: newgrp dialout)" % port)
+        return "  brak uprawnien do %s" % port
+    if "busy" in txt or "in use" in txt or "access is denied" in txt:
+        return "  port %s zajety przez inny proces (drugi render.py? monitor portu?)" % port
+    if "no such file" in txt or "could not open port" in txt:
+        return "  nie ma takiego portu - ekran wypiety? sprawdz: python3 turing.py --list"
+    return ""
 
 
 class Turing:
@@ -152,7 +178,9 @@ def test_pattern(w, h):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", required=True)
+    ap.add_argument("--port", help="np. COM5 albo /dev/ttyACM0; AUTO = wykryj")
+    ap.add_argument("--list", action="store_true",
+                    help="wypisz porty szeregowe i zakoncz")
     ap.add_argument("--hello", action="store_true")
     ap.add_argument("--test", action="store_true")
     ap.add_argument("--image")
@@ -161,10 +189,29 @@ def main():
     ap.add_argument("--brightness", type=int, default=None)
     args = ap.parse_args()
 
+    if args.list:
+        from serial.tools import list_ports
+        found = auto_detect()
+        for p in list_ports.comports():
+            mark = "  <-- ekran" if p.device == found else ""
+            print("%-16s %s%s" % (p.device, p.hwid, mark))
+        if not found:
+            print("\nnie znalazlem ekranu 1A86:5722")
+        return
+
+    if not args.port:
+        ap.error("podaj --port (albo --port AUTO), ewentualnie --list")
+    if args.port.upper() == "AUTO":
+        args.port = auto_detect()
+        if not args.port:
+            print("nie znalazlem ekranu 1A86:5722 - sprawdz: python3 turing.py --list")
+            sys.exit(1)
+
     try:
         t = Turing(args.port)
     except Exception as e:
         print("NIE MOGE OTWORZYC PORTU:", e)
+        print(port_hint(args.port, e))
         sys.exit(1)
     print("port %s otwarty" % args.port)
 

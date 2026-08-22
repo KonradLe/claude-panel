@@ -324,7 +324,7 @@ function bars(list, keyName, keyVal, colorVar){
   var max = Math.max.apply(null, list.map(function(x){ return x[keyVal]; })) || 1;
   return list.map(function(x){
     var w = Math.max(2, Math.round(x[keyVal] / max * 100));
-    return '<div class="rowline"><span class="n">' + x[keyName] + '</span>' +
+    return '<div class="rowline"><span class="n">' + esc(x[keyName]) + '</span>' +
            '<span class="track"><span class="fill" style="width:' + w + '%;background:' + colorVar + '"></span></span>' +
            '<span class="num">' + fmt(x[keyVal]) + '</span></div>';
   }).join('');
@@ -408,7 +408,7 @@ function render(s){
         return '<div class="rowline"><span class="live"></span>' +
                '<span class="n" style="min-width:300px;flex:1">' + esc(x.title) + '</span>' +
                kind + ag +
-               '<span class="muted" style="font-size:12px">' + x.project + '</span>' +
+               '<span class="muted" style="font-size:12px">' + esc(x.project) + '</span>' +
                '<span class="num">' + Math.round(x.idleMs/1000) + ' s</span></div>';
       }).join('')
     : '<div class="empty">' + t('noSessions') + '</div>';
@@ -434,7 +434,7 @@ function render(s){
     box.className = 'alert on';
     document.getElementById('alertTxt').textContent =
       waiting.length > 1 ? t('waitN', waiting.length) : t('wait1');
-    document.getElementById('alertSub').textContent = esc(waiting[0].title || '');
+    document.getElementById('alertSub').textContent = waiting[0].title || '';
   } else box.className = 'alert';
 
   document.getElementById('clock').textContent =

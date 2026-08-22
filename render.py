@@ -19,6 +19,7 @@ W naglowku zamiast napisu CLAUDE mieszka pikselowy stworek:
 import argparse
 import json
 import os
+import signal
 import time
 import urllib.request
 from collections import deque
@@ -73,24 +74,118 @@ MASCOT_ZONE = (6, 2, 208, 40)
 # Twardy kill (Stop-Process) w polowie transmisji bitmapy desynchronizuje
 # parser ekranu - kolejny proces wysyla komendy, a ekran zjada je jako
 # brakujace piksele i pokazuje smieci.
-STOP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stop.flag")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STOP_FLAG = os.path.join(BASE_DIR, "stop.flag")
+PREVIEW = os.path.join(BASE_DIR, "preview.png")
+
+# systemd zatrzymuje usluge sygnalem TERM. Domyslnie zabilby proces w
+# dowolnym momencie - takze w polowie bitmapy, co desynchronizuje parser
+# ekranu. Tu TERM tylko podnosi flage, a petla konczy sie MIEDZY zapisami.
+_stopping = False
 
 
-def font(name, size):
+def _on_term(sig, _frm):
+    global _stopping
+    if _stopping:
+        signal.signal(sig, signal.SIG_DFL)   # powtorzony sygnal = konczymy od razu
+        os.kill(os.getpid(), sig)
+        return
+    _stopping = True
+
+
+for _s in ("SIGTERM", "SIGINT", "SIGHUP"):
+    if hasattr(signal, _s):
+        try:
+            signal.signal(getattr(signal, _s), _on_term)
+        except (ValueError, OSError):
+            pass
+
+
+# Krojow szukamy po ROLI, nie po nazwie pliku - Segoe UI jest tylko na
+# Windows, wiec na Linuksie/macOS bierzemy pierwszy dostepny odpowiednik.
+# Uklad mierzy szerokosc tekstu w locie, wiec inna szerokosc kroju nie
+# rozjezdza sie - napisy same sie przycinaja.
+FONT_DIRS = [
+    "C:/Windows/Fonts",
+    "/usr/share/fonts/truetype/noto",
+    "/usr/share/fonts/truetype/liberation",
+    "/usr/share/fonts/truetype/dejavu",
+    "/usr/share/fonts",
+    os.path.expanduser("~/.local/share/fonts"),
+    os.path.expanduser("~/.fonts"),
+    "/System/Library/Fonts",
+    "/Library/Fonts",
+]
+
+FONT_ROLES = {
+    "bold":     ["segoeuib.ttf", "NotoSans-Bold.ttf", "LiberationSans-Bold.ttf",
+                 "DejaVuSans-Bold.ttf", "HelveticaNeue.ttc"],
+    # Semibold ma na Linuksie zwykle tylko dwie wagi do wyboru - bierzemy
+    # Bold; hierarchie i tak niesie rozmiar, nie sama waga.
+    "semibold": ["seguisb.ttf", "NotoSans-SemiBold.ttf", "NotoSans-Medium.ttf",
+                 "NotoSans-Bold.ttf", "LiberationSans-Bold.ttf",
+                 "DejaVuSans-Bold.ttf", "HelveticaNeue.ttc"],
+    "regular":  ["segoeui.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
+                 "DejaVuSans.ttf", "Helvetica.ttc"],
+}
+
+_font_cache = {}
+
+
+_font_index = None
+
+
+def _build_font_index():
+    """Mapa nazwa_pliku -> sciezka. Budowana raz, i tylko wtedy, gdy
+    proste sprawdzenie sciezek nic nie dalo."""
+    idx = {}
+    for d in FONT_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):
+            for f in files:
+                idx.setdefault(f, os.path.join(root, f))
+    return idx
+
+
+def _find_font_file(candidates):
+    global _font_index
+    for name in candidates:
+        for d in FONT_DIRS:
+            direct = os.path.join(d, name)
+            if os.path.isfile(direct):
+                return direct
+    if _font_index is None:
+        _font_index = _build_font_index()
+    for name in candidates:
+        if name in _font_index:
+            return _font_index[name]
+    return None
+
+
+def font(role, size):
+    key = (role, size)
+    if key in _font_cache:
+        return _font_cache[key]
+    path = _find_font_file(FONT_ROLES[role])
     try:
-        return ImageFont.truetype("C:/Windows/Fonts/" + name, size)
+        f = ImageFont.truetype(path, size) if path else ImageFont.load_default()
     except OSError:
-        return ImageFont.load_default()
+        f = ImageFont.load_default()
+    if path is None:
+        print("nie znalazlem kroju dla roli %s - awaryjny font wbudowany" % role)
+    _font_cache[key] = f
+    return f
 
 
-f_brand = font("segoeuib.ttf", 23)
-f_pct   = font("segoeuib.ttf", 36)
-f_label = font("seguisb.ttf", 19)
-f_mid   = font("seguisb.ttf", 17)
-f_small = font("segoeui.ttf", 15)
-f_tiny  = font("segoeui.ttf", 13)
-f_sess  = font("seguisb.ttf", 17)   # nazwy sesji - najczesciej czytana rzecz
-f_sesst = font("segoeui.ttf", 14)   # czas przy sesji
+f_brand = font("bold", 23)
+f_pct   = font("bold", 36)
+f_label = font("semibold", 19)
+f_mid   = font("semibold", 17)
+f_small = font("regular", 15)
+f_tiny  = font("regular", 13)
+f_sess  = font("semibold", 17)   # nazwy sesji - najczesciej czytana rzecz
+f_sesst = font("regular", 14)    # czas przy sesji
 
 
 def fetch():
@@ -770,7 +865,7 @@ def main():
                     try:
                         prev = base.copy()
                         mascot.paint(ImageDraw.Draw(prev))
-                        prev.save("preview.png")
+                        prev.save(PREVIEW)
                     except Exception as e:
                         print("blad zapisu podgladu:", e)
 
@@ -844,6 +939,9 @@ def main():
                             break
 
             if not loop:
+                break
+            if _stopping:
+                print("sygnal zatrzymania - koncze lagodnie")
                 break
             if os.path.exists(STOP_FLAG):
                 try:
