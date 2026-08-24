@@ -19,6 +19,7 @@ W naglowku zamiast napisu CLAUDE mieszka pikselowy stworek:
 import argparse
 import json
 import os
+import signal
 import time
 import urllib.request
 from collections import deque
@@ -30,17 +31,19 @@ LANGS = {
         "limit5h": "LIMIT 5H", "weekly": "TYDZIEN", "sessions": "SESJE",
         "wait1": "CLAUDE CZEKA NA CIEBIE", "waitN": "%d SESJE CZEKAJA",
         "none": "nic nie pracuje", "more": "+%d dalszych", "na": "brak",
-        "tok5": "tokeny out / 5h", "tok7": "%s out / 7 dni",
+        "tok5": "tokeny out / 5h", "models7": "modele out / 7 dni",
         "reset_now": "reset lada moment", "reset_dh": "reset za %dd %dh",
         "reset_hm": "reset za %dh %02dm", "reset_m": "reset za %d min",
+        "stale_hdr": "DANE SPRZED %s",
     },
     "en": {
         "limit5h": "5H LIMIT", "weekly": "WEEKLY", "sessions": "SESSIONS",
         "wait1": "CLAUDE IS WAITING FOR YOU", "waitN": "%d SESSIONS WAITING",
         "none": "nothing running", "more": "+%d more", "na": "n/a",
-        "tok5": "out tokens / 5h", "tok7": "%s out / 7 days",
+        "tok5": "out tokens / 5h", "models7": "models out / 7 days",
         "reset_now": "resets any moment", "reset_dh": "resets in %dd %dh",
         "reset_hm": "resets in %dh %02dm", "reset_m": "resets in %d min",
+        "stale_hdr": "DATA IS %s OLD",
     },
 }
 T = LANGS["pl"]   # ustawiane w main() z --lang / PANEL_LANG
@@ -64,6 +67,22 @@ ACC   = (122, 162, 255)
 FABLE = (192, 132, 252)
 TRACK = (24, 33, 48)
 WAIT  = (56, 189, 248)   # blekit - sesja czeka na Twoja decyzje
+STALE_COL = (108, 122, 140)   # odczyt sprzed dawna - nie udajemy, ze jest swiezy
+
+# Staly kolor na model - ten sam odcien w pasku udzialow i w legendzie.
+# Nazwy przychodza juz skrocone z serwera (prettyModel).
+MODEL_COLS = {
+    "Fable": FABLE,
+    "Opus 5": ACC,
+    "Opus 4.8": (99, 140, 235),
+    "Opus": ACC,
+    "Sonnet": OK,
+    "Haiku": WARN,
+}
+
+
+def model_color(name):
+    return MODEL_COLS.get(name, DIM)
 
 # Pas naglowka nalezacy WYLACZNIE do stworka. Baza rysuje tu czyste tlo,
 # diff go ignoruje - jedynym pisarzem jest animacja.
@@ -73,24 +92,118 @@ MASCOT_ZONE = (6, 2, 208, 40)
 # Twardy kill (Stop-Process) w polowie transmisji bitmapy desynchronizuje
 # parser ekranu - kolejny proces wysyla komendy, a ekran zjada je jako
 # brakujace piksele i pokazuje smieci.
-STOP_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stop.flag")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STOP_FLAG = os.path.join(BASE_DIR, "stop.flag")
+PREVIEW = os.path.join(BASE_DIR, "preview.png")
+
+# systemd zatrzymuje usluge sygnalem TERM. Domyslnie zabilby proces w
+# dowolnym momencie - takze w polowie bitmapy, co desynchronizuje parser
+# ekranu. Tu TERM tylko podnosi flage, a petla konczy sie MIEDZY zapisami.
+_stopping = False
 
 
-def font(name, size):
+def _on_term(sig, _frm):
+    global _stopping
+    if _stopping:
+        signal.signal(sig, signal.SIG_DFL)   # powtorzony sygnal = konczymy od razu
+        os.kill(os.getpid(), sig)
+        return
+    _stopping = True
+
+
+for _s in ("SIGTERM", "SIGINT", "SIGHUP"):
+    if hasattr(signal, _s):
+        try:
+            signal.signal(getattr(signal, _s), _on_term)
+        except (ValueError, OSError):
+            pass
+
+
+# Krojow szukamy po ROLI, nie po nazwie pliku - Segoe UI jest tylko na
+# Windows, wiec na Linuksie/macOS bierzemy pierwszy dostepny odpowiednik.
+# Uklad mierzy szerokosc tekstu w locie, wiec inna szerokosc kroju nie
+# rozjezdza sie - napisy same sie przycinaja.
+FONT_DIRS = [
+    "C:/Windows/Fonts",
+    "/usr/share/fonts/truetype/noto",
+    "/usr/share/fonts/truetype/liberation",
+    "/usr/share/fonts/truetype/dejavu",
+    "/usr/share/fonts",
+    os.path.expanduser("~/.local/share/fonts"),
+    os.path.expanduser("~/.fonts"),
+    "/System/Library/Fonts",
+    "/Library/Fonts",
+]
+
+FONT_ROLES = {
+    "bold":     ["segoeuib.ttf", "NotoSans-Bold.ttf", "LiberationSans-Bold.ttf",
+                 "DejaVuSans-Bold.ttf", "HelveticaNeue.ttc"],
+    # Semibold ma na Linuksie zwykle tylko dwie wagi do wyboru - bierzemy
+    # Bold; hierarchie i tak niesie rozmiar, nie sama waga.
+    "semibold": ["seguisb.ttf", "NotoSans-SemiBold.ttf", "NotoSans-Medium.ttf",
+                 "NotoSans-Bold.ttf", "LiberationSans-Bold.ttf",
+                 "DejaVuSans-Bold.ttf", "HelveticaNeue.ttc"],
+    "regular":  ["segoeui.ttf", "NotoSans-Regular.ttf", "LiberationSans-Regular.ttf",
+                 "DejaVuSans.ttf", "Helvetica.ttc"],
+}
+
+_font_cache = {}
+
+
+_font_index = None
+
+
+def _build_font_index():
+    """Mapa nazwa_pliku -> sciezka. Budowana raz, i tylko wtedy, gdy
+    proste sprawdzenie sciezek nic nie dalo."""
+    idx = {}
+    for d in FONT_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, files in os.walk(d):
+            for f in files:
+                idx.setdefault(f, os.path.join(root, f))
+    return idx
+
+
+def _find_font_file(candidates):
+    global _font_index
+    for name in candidates:
+        for d in FONT_DIRS:
+            direct = os.path.join(d, name)
+            if os.path.isfile(direct):
+                return direct
+    if _font_index is None:
+        _font_index = _build_font_index()
+    for name in candidates:
+        if name in _font_index:
+            return _font_index[name]
+    return None
+
+
+def font(role, size):
+    key = (role, size)
+    if key in _font_cache:
+        return _font_cache[key]
+    path = _find_font_file(FONT_ROLES[role])
     try:
-        return ImageFont.truetype("C:/Windows/Fonts/" + name, size)
+        f = ImageFont.truetype(path, size) if path else ImageFont.load_default()
     except OSError:
-        return ImageFont.load_default()
+        f = ImageFont.load_default()
+    if path is None:
+        print("nie znalazlem kroju dla roli %s - awaryjny font wbudowany" % role)
+    _font_cache[key] = f
+    return f
 
 
-f_brand = font("segoeuib.ttf", 23)
-f_pct   = font("segoeuib.ttf", 36)
-f_label = font("seguisb.ttf", 19)
-f_mid   = font("seguisb.ttf", 17)
-f_small = font("segoeui.ttf", 15)
-f_tiny  = font("segoeui.ttf", 13)
-f_sess  = font("seguisb.ttf", 17)   # nazwy sesji - najczesciej czytana rzecz
-f_sesst = font("segoeui.ttf", 14)   # czas przy sesji
+f_brand = font("bold", 23)
+f_pct   = font("bold", 36)
+f_label = font("semibold", 19)
+f_mid   = font("semibold", 17)
+f_small = font("regular", 15)
+f_tiny  = font("regular", 13)
+f_sess  = font("semibold", 17)   # nazwy sesji - najczesciej czytana rzecz
+f_sesst = font("regular", 14)    # czas przy sesji
 
 
 def fetch():
@@ -140,16 +253,33 @@ def bar(d, x, y, w, h, pct, col):
         d.ellipse([x, y, x + h, y + h], fill=col)
 
 
-def block(d, y, h, label, lim, col_override=None):
+def age_text(ms):
+    """Wiek odczytu w skrocie: 47s / 12min / 3h."""
+    if ms is None:
+        return "?"
+    sec = ms / 1000
+    if sec < 90:
+        return "%ds" % sec
+    if sec < 5400:
+        return "%dmin" % (sec / 60)
+    return "%.0fh" % (sec / 3600)
+
+
+def block(d, y, h, label, lim, col_override=None, stale=False):
     """Jeden limit: etykieta i reset po lewej, duzy procent po prawej,
-    pasek u dolu."""
+    pasek u dolu.
+
+    Przy nieaktualnym odczycie CALY blok gasnie (wiek stoi na pasku pod
+    naglowkiem). Duza cyfra wyglada tak samo pewnie niezaleznie od tego, czy
+    ma sekunde, czy godzine - a godzinny odczyt potrafil sie mylic o 33
+    punkty: panel pokazywal 32%, konto bylo na 65%."""
     if not lim or lim.get("percent") is None:
         d.text((14, y + 6), label, font=f_label, fill=DIM)
         d.text((W - 14, y + 6), T["na"], font=f_small, fill=DIM, anchor="ra")
         return
     pct = lim["percent"]
-    col = col_override or color_for(pct)
-    d.text((14, y + 2), label, font=f_label, fill=TXT)
+    col = STALE_COL if stale else (col_override or color_for(pct))
+    d.text((14, y + 2), label, font=f_label, fill=TXT if not stale else DIM)
     d.text((W - 14, y - 4), "%d%%" % pct, font=f_pct, fill=col, anchor="ra")
     t = until(lim.get("resetsAt"))
     if t:
@@ -158,6 +288,7 @@ def block(d, y, h, label, lim, col_override=None):
 
 
 FOOTER_ROW_H = 26
+MODELS_ROW_H = 50     # etykieta + pasek udzialow + legenda
 SESS_ROW_H = 27
 DOT_BOX = 16          # kwadrat odswiezany przy miganiu
 DONE = (30, 95, 80)   # sesja skonczona - swieci, ale nie miga
@@ -188,6 +319,46 @@ def footer_row(d, y, k, v, vcol=TXT):
     d.text((W - 14, y - 2), v, font=f_mid, fill=vcol, anchor="ra")
 
 
+def models_row(d, y, models):
+    """Podzial tokenow wyjsciowych na modele w oknie 7 dni: pasek udzialow
+    i legenda.
+
+    Wczesniej stal tu licznik modelu objetego limitem per-model. Konta bez
+    takiego limitu (a wiec i bez nazwy modelu z API) trafialy na klucz
+    "model", ktorego w danych nie ma - i wiersz pokazywal 0 przy realnych
+    milionach tokenow."""
+    items = sorted((((n, (v or {}).get("out", 0)) for n, v in (models or {}).items())),
+                   key=lambda kv: -kv[1])
+    items = [(n, o) for n, o in items if o > 0]
+
+    d.text((14, y), T["models7"], font=f_small, fill=DIM)
+    if not items:
+        d.text((W - 14, y - 2), T["na"], font=f_mid, fill=DIM, anchor="ra")
+        return
+    total = sum(o for _, o in items)
+    d.text((W - 14, y - 2), fmt(total), font=f_mid, fill=TXT, anchor="ra")
+
+    # pasek udzialow: ostatni segment dobija do prawej krawedzi, zeby
+    # zaokraglenia nie zostawialy szpary
+    bx, bw, by = 14, W - 28, y + 19
+    x = bx
+    for i, (n, o) in enumerate(items):
+        seg = (bx + bw - x) if i == len(items) - 1 else max(2, int(bw * o / total))
+        d.rectangle([x, by, x + seg - 1, by + 8], fill=model_color(n))
+        x += seg
+
+    # legenda: tyle pozycji, ile faktycznie miesci sie w szerokosci
+    lx, ly = 14, y + 29
+    for n, o in items:
+        txt = "%s %s" % (n, fmt(o))
+        need = 10 + f_tiny.getlength(txt)
+        if lx + need > W - 14:
+            break
+        d.rectangle([lx, ly + 3, lx + 5, ly + 9], fill=model_color(n))
+        d.text((lx + 10, ly), txt, font=f_tiny, fill=DIM)
+        lx += need + 10
+
+
 def draw(s, phase=True):
     """Rysuje pelna klatke. `phase` = aktualna faza migania kropek - dzieki
     temu baza jest zgodna z tym, co wisi na ekranie, i diff nie zapala
@@ -203,13 +374,9 @@ def draw(s, phase=True):
 
     # Wiek danych limitowych - w naglowku obok zegara.
     age = lim.get("ageMs")
-    if age is None:
-        age_txt, age_col = "?", WARN
-    else:
-        sec = age / 1000
-        age_txt = ("%ds" % sec if sec < 90 else
-                   "%dmin" % (sec / 60) if sec < 5400 else "%.0fh" % (sec / 3600))
-        age_col = WARN if (lim.get("liveError") or sec > 5400) else DIM
+    stale = bool(lim.get("stale"))
+    age_txt = age_text(age)
+    age_col = WARN if (stale or lim.get("liveError")) else DIM
 
     # ---- naglowek: strefa stworka + zegar ----
     d.text((W - 14, 14), datetime.fromtimestamp(s["now"] / 1000).strftime("%H:%M"),
@@ -225,6 +392,14 @@ def draw(s, phase=True):
         msg = T["waitN"] % len(waiting) if len(waiting) > 1 else T["wait1"]
         d.text((W // 2, y + 19), msg, font=f_mid, fill=(190, 230, 253), anchor="mm")
         y += 46
+
+    # ---- pasek: odczyt limitow nieaktualny ----
+    if stale:
+        d.rounded_rectangle([10, y, W - 10, y + 30], radius=8,
+                            fill=(44, 32, 10), outline=WARN)
+        d.text((W // 2, y + 15), T["stale_hdr"] % age_text(age),
+               font=f_mid, fill=(253, 224, 165), anchor="mm")
+        y += 38
 
     # ---- pasek krytyczny (najgorszy limit >=85%) ----
     sc = lim.get("scoped")
@@ -244,16 +419,16 @@ def draw(s, phase=True):
         y += 42
 
     # ---- stopka zakotwiczona na DOLE ----
-    foot_h = 12 + 2 * FOOTER_ROW_H
+    foot_h = 12 + FOOTER_ROW_H + MODELS_ROW_H
     foot_y = H - foot_h
 
     # ---- trzy limity ----
     need_sess = 26 + 2 * SESS_ROW_H
     blk = max(50, min(58, (foot_y - y - need_sess) // 3))
 
-    block(d, y, blk, T["limit5h"], lim.get("session"));    y += blk
-    block(d, y, blk, T["weekly"],  lim.get("weekly"), ACC); y += blk
-    block(d, y, blk, sc_name,      sc, FABLE);             y += blk
+    block(d, y, blk, T["limit5h"], lim.get("session"), stale=stale);    y += blk
+    block(d, y, blk, T["weekly"],  lim.get("weekly"), ACC, stale=stale); y += blk
+    block(d, y, blk, sc_name,      sc, FABLE, stale=stale);             y += blk
 
     # ---- sesje: zabieraja wszystko az do stopki ----
     ses = s.get("sessions") or []
@@ -299,15 +474,12 @@ def draw(s, phase=True):
     # ---- stopka: tokeny ----
     w5 = s.get("window5h") or {}
     w7 = s.get("window7d") or {}
-    # tokeny modelu z limitem scoped - nazwa z API, nie zaszyta na sztywno
-    sc_disp = (sc or {}).get("name") or "model"
-    sc_tok = (w7.get("models") or {}).get(sc_disp, {}).get("out", 0)
 
     d.line([(14, foot_y), (W - 14, foot_y)], fill=LINE, width=1)
     fy = foot_y + 12
     footer_row(d, fy, T["tok5"], fmt(w5.get("out")))
     fy += FOOTER_ROW_H
-    footer_row(d, fy, T["tok7"] % sc_disp, fmt(sc_tok), FABLE)
+    models_row(d, fy, w7.get("models"))
 
     global LAST_DOTS
     LAST_DOTS = dots
@@ -770,7 +942,7 @@ def main():
                     try:
                         prev = base.copy()
                         mascot.paint(ImageDraw.Draw(prev))
-                        prev.save("preview.png")
+                        prev.save(PREVIEW)
                     except Exception as e:
                         print("blad zapisu podgladu:", e)
 
@@ -844,6 +1016,9 @@ def main():
                             break
 
             if not loop:
+                break
+            if _stopping:
+                print("sygnal zatrzymania - koncze lagodnie")
                 break
             if os.path.exists(STOP_FLAG):
                 try:

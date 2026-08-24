@@ -230,6 +230,7 @@ var I18N = {
     resp:'odp.', tagOwn:'twoja nazwa', tagAI:'auto', tagPrompt:'z promptu', tagAgents:'{0} agentów',
     noSessions:'nic teraz nie pracuje', noLimits:'brak limitów',
     limitsAgo:'limity: {0} temu · {1}', srcFile:'plik', apiErr:'błąd odpytywania API: ',
+    staleAgo:'odczyt sprzed {0}', staleWhy:'Panel nie zdołał odświeżyć limitów — pokazana wartość jest sprzed {0} i mogła się mocno zmienić.',
     serverDown:'serwer nie odpowiada',
     wait1:'Claude czeka na Twoją odpowiedź', waitN:'{0} sesje czekają na Ciebie',
     splitMain:'sesje główne', splitAgents:'agenci / workflow',
@@ -249,6 +250,7 @@ var I18N = {
     resp:'resp.', tagOwn:'your title', tagAI:'auto', tagPrompt:'from prompt', tagAgents:'{0} agents',
     noSessions:'nothing running right now', noLimits:'no limits data',
     limitsAgo:'limits: {0} ago · {1}', srcFile:'file', apiErr:'usage API error: ',
+    staleAgo:'{0} old', staleWhy:'The panel could not refresh the limits — this reading is {0} old and may be well out of date.',
     serverDown:'server not responding',
     wait1:'Claude is waiting for your reply', waitN:'{0} sessions waiting for you',
     splitMain:'main sessions', splitAgents:'agents / workflows',
@@ -301,7 +303,10 @@ function until(iso){
   return t('resetM', m);
 }
 
-function gauge(arcId, valId, resId, sevId, lim, color){
+// stale = odczyt przestal byc biezacy. Wskaznik wtedy GASNIE i mowi, ile ma
+// lat - inaczej godzinny odczyt wyglada dokladnie tak samo jak sprzed chwili
+// (widziane na zywo: panel pokazywal 32%, konto bylo na 59%).
+function gauge(arcId, valId, resId, sevId, lim, color, stale, ageTxt){
   var arc = document.getElementById(arcId), val = document.getElementById(valId),
       res = document.getElementById(resId), sev = document.getElementById(sevId);
   if (!lim || lim.percent == null){
@@ -309,12 +314,14 @@ function gauge(arcId, valId, resId, sevId, lim, color){
     arc.setAttribute('stroke-dashoffset', C); sev.textContent = ''; return;
   }
   var p = Math.max(0, Math.min(100, lim.percent));
-  var col = color || colorFor(p);
+  var col = stale ? 'var(--dim)' : (color || colorFor(p));
   arc.setAttribute('stroke-dashoffset', C * (1 - p/100));
   arc.setAttribute('stroke', col);
   val.textContent = p + '%'; val.style.color = col;
   res.textContent = until(lim.resetsAt);
-  if (lim.severity && lim.severity !== 'normal'){
+  if (stale){
+    sev.textContent = '⏱ ' + t('staleAgo', ageTxt); sev.style.color = 'var(--warn)';
+  } else if (lim.severity && lim.severity !== 'normal'){
     sev.textContent = '⚠ ' + lim.severity; sev.style.color = 'var(--warn)';
   } else sev.textContent = '';
 }
@@ -324,7 +331,7 @@ function bars(list, keyName, keyVal, colorVar){
   var max = Math.max.apply(null, list.map(function(x){ return x[keyVal]; })) || 1;
   return list.map(function(x){
     var w = Math.max(2, Math.round(x[keyVal] / max * 100));
-    return '<div class="rowline"><span class="n">' + x[keyName] + '</span>' +
+    return '<div class="rowline"><span class="n">' + esc(x[keyName]) + '</span>' +
            '<span class="track"><span class="fill" style="width:' + w + '%;background:' + colorVar + '"></span></span>' +
            '<span class="num">' + fmt(x[keyVal]) + '</span></div>';
   }).join('');
@@ -345,12 +352,21 @@ function drawChart(hourly){
   }).join('');
 }
 
+function ageText(ms){
+  if (ms == null) return '?';
+  var sec = Math.round(ms/1000);
+  return sec < 90 ? sec + ' s'
+       : sec < 5400 ? Math.round(sec/60) + ' min'
+       : (sec/3600).toFixed(1) + ' h';
+}
+
 function render(s){
   var L = s.limits || {};
   var scName = ((L.scoped && L.scoped.name) || 'model').toUpperCase();
-  gauge('a5','v5','r5','s5', L.session, null);
-  gauge('aW','vW','rW','sW', L.weekly, 'var(--acc)');
-  gauge('aF','vF','rF','sF', L.scoped, 'var(--fable)');
+  var stale = !!L.stale, ageTxt = ageText(L.ageMs);
+  gauge('a5','v5','r5','s5', L.session, null, stale, ageTxt);
+  gauge('aW','vW','rW','sW', L.weekly, 'var(--acc)', stale, ageTxt);
+  gauge('aF','vF','rF','sF', L.scoped, 'var(--fable)', stale, ageTxt);
   document.getElementById('nF').textContent = t('gModel') + scName;
 
   // Pasek krytyczny - bierze najgorszy z trzech limitow.
@@ -408,7 +424,7 @@ function render(s){
         return '<div class="rowline"><span class="live"></span>' +
                '<span class="n" style="min-width:300px;flex:1">' + esc(x.title) + '</span>' +
                kind + ag +
-               '<span class="muted" style="font-size:12px">' + x.project + '</span>' +
+               '<span class="muted" style="font-size:12px">' + esc(x.project) + '</span>' +
                '<span class="num">' + Math.round(x.idleMs/1000) + ' s</span></div>';
       }).join('')
     : '<div class="empty">' + t('noSessions') + '</div>';
@@ -416,15 +432,12 @@ function render(s){
   var el = document.getElementById('fresh');
   if (L.ageMs == null){ el.textContent = t('noLimits'); el.className = 'badge bad'; }
   else {
-    var sec = Math.round(L.ageMs/1000);
-    var age = sec < 90 ? sec + ' s'
-            : sec < 5400 ? Math.round(sec/60) + ' min'
-            : (sec/3600).toFixed(1) + ' h';
-    // zrodlo: 'api' = odpytujemy sami co 2 min, 'plik' = czekamy na Claude Code
+    // zrodlo: 'api' = odpytujemy sami, 'plik' = czekamy na Claude Code
     var src = L.source === 'api' ? 'API' : t('srcFile');
-    el.textContent = t('limitsAgo', age, src);
-    el.title = L.liveError ? (t('apiErr') + L.liveError) : '';
-    el.className = 'badge' + (L.liveError ? ' warn' : (sec > 5400 ? ' warn' : ''));
+    el.textContent = t('limitsAgo', ageTxt, src);
+    el.title = (stale ? t('staleWhy', ageTxt) + ' ' : '') +
+               (L.liveError ? (t('apiErr') + L.liveError) : '');
+    el.className = 'badge' + (stale ? ' bad' : (L.liveError ? ' warn' : ''));
   }
 
   // JEDNO zrodlo prawdy o "czeka" - stany sesji (tak samo jak na ekranie)
@@ -434,7 +447,7 @@ function render(s){
     box.className = 'alert on';
     document.getElementById('alertTxt').textContent =
       waiting.length > 1 ? t('waitN', waiting.length) : t('wait1');
-    document.getElementById('alertSub').textContent = esc(waiting[0].title || '');
+    document.getElementById('alertSub').textContent = waiting[0].title || '';
   } else box.className = 'alert';
 
   document.getElementById('clock').textContent =

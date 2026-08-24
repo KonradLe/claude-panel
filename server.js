@@ -6,6 +6,7 @@ const path = require('path');
 const os = require('os');
 const { execFile } = require('child_process');
 
+const IS_WIN = process.platform === 'win32';
 const HOME = os.homedir();
 const PROJECTS = path.join(HOME, '.claude', 'projects');
 const CLAUDE_JSON = path.join(HOME, '.claude.json');
@@ -14,7 +15,10 @@ const CREDS = path.join(HOME, '.claude', '.credentials.json');
 // Ten sam endpoint, ktory wola Claude Code. Bez tego limity odswiezaly sie
 // dopiero, gdy klient sam po nie siegnal - bywalo, ze co dwie godziny.
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
-const LIVE_POLL_MS = Number(process.env.PANEL_USAGE_POLL_MS) || 2 * 60 * 1000;
+// Endpoint jest wspolny dla wszystkich klientow tego konta (kazdy Claude
+// Code na kazdej maszynie + ten panel), wiec latwo o 429. Trzy minuty w
+// zupelnosci wystarczaja: okno 5h rusza sie o ~1% na kilka minut pracy.
+const LIVE_POLL_MS = Number(process.env.PANEL_USAGE_POLL_MS) || 3 * 60 * 1000;
 const LIVE_ENABLED = process.env.PANEL_NO_API !== '1';
 
 // Ostatni udany odczyt z API trzymamy takze na dysku. Bez tego restart
@@ -23,6 +27,12 @@ const LIVE_ENABLED = process.env.PANEL_NO_API !== '1';
 const USAGE_CACHE = path.join(__dirname, 'usage-cache.json');
 const PUBLIC = path.join(__dirname, 'public');
 const PORT = Number(process.env.PANEL_PORT) || 4747;
+
+// Domyslnie sluchamy TYLKO lokalnie - na porcie widac tytuly sesji, nazwy
+// projektow i nazwe konta, a /api/hook przyjmuje POST-y bez uwierzytelnienia.
+// Dostep z sieci (np. tablet) swiadomie: PANEL_BIND=0.0.0.0
+const BIND = process.env.PANEL_BIND || '127.0.0.1';
+const BIND_LOCAL = BIND === '127.0.0.1' || BIND === '::1' || BIND === 'localhost';
 
 const KEEP_DAYS = 8;              // ile dni historii trzymamy w pamieci
 const ACTIVE_MS = 30 * 60 * 1000; // jak dlugo sesja wisi na liscie po ostatnim ruchu
@@ -45,13 +55,32 @@ let lastAccount = null;
 
 // Endpoint ma wlasny limit czestotliwosci i potrafi odpowiedziec 429.
 // Po odmowie odczekujemy coraz dluzej, zamiast dobijac sie w kolko.
+//
+// Gorna granica jest NISKA celowo. Przy 30 minutach jedno pechowe 429 tuz po
+// pauzie odnawialo ja na nastepne 30 minut i panel potrafil pokazywac godzine
+// stary odczyt (32% przy realnych 59%) - z pelna pewnoscia siebie, bo duza
+// cyfra wyglada tak samo swiezo jak zawsze. Odrzucone zapytanie kosztuje
+// serwer tyle co nic, nieaktualny procent kosztuje zaufanie do calego panelu.
 let backoffUntil = 0;
 let backoffMs = 0;
-const BACKOFF_MAX = 30 * 60 * 1000;
+const BACKOFF_MAX = 10 * 60 * 1000;
+
+// Po tym czasie odczyt przestaje uchodzic za biezacy - klienci maja go
+// wtedy pokazac jako przyblizenie, nie jako stan faktyczny.
+const STALE_MS = Math.max(8 * 60 * 1000, LIVE_POLL_MS * 3);
 
 // Odpytuje API o zuzycie. Token czytamy z pliku PRZY KAZDYM wywolaniu, zeby
 // samo podchwycic odswiezenie, gdy Claude Code go wymieni. Nigdzie go nie
 // kopiujemy, nie logujemy i nie zwracamy w /api/state.
+// Retry-After bywa liczba sekund albo data HTTP - oba warianty sa legalne.
+function retryAfterMs(header) {
+  if (!header) return null;
+  const secs = Number(header);
+  if (Number.isFinite(secs)) return Math.max(0, secs * 1000);
+  const at = Date.parse(header);
+  return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
+}
+
 async function pollLiveUsage() {
   if (!LIVE_ENABLED) return;
   if (Date.now() < backoffUntil) return;
@@ -76,9 +105,13 @@ async function pollLiveUsage() {
       signal: ctl,
     });
     if (r.status === 429) {
-      backoffMs = Math.min(backoffMs ? backoffMs * 2 : LIVE_POLL_MS, BACKOFF_MAX);
+      // Gdy serwer sam mowi, kiedy wrocic - sluchamy go zamiast zgadywac.
+      const ra = retryAfterMs(r.headers.get('retry-after'));
+      backoffMs = ra !== null
+        ? Math.min(ra, BACKOFF_MAX)
+        : Math.min(backoffMs ? backoffMs * 2 : LIVE_POLL_MS, BACKOFF_MAX);
       backoffUntil = Date.now() + backoffMs;
-      liveError = 'HTTP 429 - pauza ' + Math.round(backoffMs / 60000) + ' min';
+      liveError = 'HTTP 429 - pauza ' + Math.max(1, Math.round(backoffMs / 60000)) + ' min';
       return;
     }
     if (!r.ok) {
@@ -115,9 +148,14 @@ function mapUtilization(u, fetchedAtMs, source) {
       byKind[l.kind] = l;
     }
   }
+  const ageMs = fetchedAtMs ? Date.now() - fetchedAtMs : null;
   return {
     fetchedAtMs,
-    ageMs: fetchedAtMs ? Date.now() - fetchedAtMs : null,
+    ageMs,
+    // Panel ma prawo pokazac stary odczyt, ale nie ma prawa udawac, ze jest
+    // swiezy - to samo pole czytaja i ekran, i dashboard.
+    stale: ageMs === null || ageMs > STALE_MS,
+    staleAfterMs: STALE_MS,
     source,
     liveError,
     session: pick(byKind.session, u.five_hour),
@@ -261,11 +299,25 @@ function ingest(file) {
 
 // Projekt = KATALOG NAJWYZSZEGO POZIOMU pod projects/. Glebiej siedza podkatalogi
 // sesji, a w nich subagents/workflows/wf_* - to wciaz ten sam projekt.
+// Claude Code koduje sciezke katalogu w nazwie folderu, zamieniajac
+// separatory na "-": C:\Users\ola\dev -> "C--Users-ola-dev",
+// /home/ola/dev -> "-home-ola-dev". Prefiks katalogu domowego liczymy
+// z realnego HOME, zamiast zgadywac wzorce per system.
+const HOME_ENC = HOME.replace(/[\\/:._]/g, '-');
+
 function decodeProject(filePath) {
   const rel = path.relative(PROJECTS, filePath);
   const top = rel.split(path.sep)[0] || '';
-  let s = top.replace(/^[A-Za-z]--/, '')        // "c--"          -> ""
-             .replace(/^Users-[^-]+-?/, '');    // "Users-<nazwa>-" -> ""
+  let s = top;
+  if (s === HOME_ENC) s = '';
+  else if (s.startsWith(HOME_ENC + '-')) s = s.slice(HOME_ENC.length + 1);
+  else {
+    // inny uzytkownik / przeniesiony katalog - zostaja wzorce ogolne
+    s = s.replace(/^[A-Za-z]--/, '')         // "c--"            -> ""
+         .replace(/^Users-[^-]+-?/, '')      // "Users-<nazwa>-" -> ""
+         .replace(/^-?home-[^-]+-?/, '');    // "-home-<nazwa>-" -> ""
+  }
+  s = s.replace(/^-+/, '');   // "/srv/..." koduje sie z wiodacym "-"
   return s ? s.replace(/-/g, ' ') : 'katalog domowy';
 }
 
@@ -327,10 +379,21 @@ function refresh() {
   }
 }
 
+// Windows: tasklist. Linux/macOS: pgrep po DOKLADNEJ nazwie procesu
+// (comm == "claude") i tylko dla naszego UID - "-f claude" lapalo tez
+// cudze polecenia zawierajace to slowo (np. "python -m claude_usage").
 function countProcesses() {
-  execFile('tasklist', ['/FI', 'IMAGENAME eq claude.exe', '/FO', 'CSV', '/NH'], { windowsHide: true }, (err, stdout) => {
-    if (err) return;
-    procCount = (stdout.match(/^"claude\.exe"/gim) || []).length;
+  if (IS_WIN) {
+    execFile('tasklist', ['/FI', 'IMAGENAME eq claude.exe', '/FO', 'CSV', '/NH'], { windowsHide: true }, (err, stdout) => {
+      if (err) return;
+      procCount = (stdout.match(/^"claude\.exe"/gim) || []).length;
+    });
+    return;
+  }
+  execFile('pgrep', ['-x', '-c', '-u', String(process.getuid()), 'claude'], (err, stdout) => {
+    // pgrep konczy sie kodem 1, gdy nic nie pasuje - to zero, nie blad
+    if (err && err.code !== 1) return;
+    procCount = Number(String(stdout).trim()) || 0;
   });
 }
 
@@ -465,30 +528,97 @@ function buildState() {
   };
 }
 
+// Meldunki hooka trafiaja tu bez uwierzytelnienia, a kluczem jest pole z
+// zadania - bez sprzatania mapa rosla bez konca (przeterminowane wpisy byly
+// tylko odfiltrowywane przy wyswietlaniu, nigdy nie usuwane).
+const ALERTS_MAX = 200;
+
+function str(v, max) {
+  return typeof v === 'string' ? v.slice(0, max) : '';
+}
+
+function pruneAlerts() {
+  const now = Date.now();
+  for (const [k, a] of alerts) if (now - a.at >= ALERT_TTL) alerts.delete(k);
+  while (alerts.size >= ALERTS_MAX) alerts.delete(alerts.keys().next().value);
+}
+
 // ---------------------------------------------------------------- serwer
+const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
+
+function hostnameOf(value, scheme) {
+  try { return new URL((scheme || 'http://') + value).hostname.replace(/^\[|\]$/g, ''); }
+  catch { return null; }
+}
+
+// DNS rebinding: zlosliwa strona ustawia swojej domenie adres 127.0.0.1 i po
+// chwili czyta z niej /api/state jako "swoje" zrodlo - polityka same-origin
+// tego nie zatrzyma, bo dla przegladarki to ta sama nazwa. Zatrzymuje to
+// dopiero sprawdzenie naglowka Host: prawdziwy panel wolany jest po adresie
+// petli zwrotnej, atak - po nazwie domeny napastnika.
+function hostAllowed(req) {
+  if (!BIND_LOCAL) return true;              // swiadome otwarcie na siec
+  const h = req.headers.host;
+  if (!h) return true;                       // HTTP/1.0 / lokalne skrypty
+  const name = hostnameOf(h);
+  return !!name && LOOPBACK.has(name);
+}
+
+// CSRF: dowolna strona w przegladarce moze wyslac POST na 127.0.0.1 i
+// podrzucic falszywy meldunek hooka. Przegladarka dolacza wtedy Origin -
+// curl z hooka Claude Code nie dolacza go wcale.
+function originAllowed(req) {
+  const o = req.headers.origin;
+  if (!o) return true;
+  const name = hostnameOf(o, '');
+  if (name && LOOPBACK.has(name)) return true;
+  const self = req.headers.host ? hostnameOf(req.headers.host) : null;
+  return !!name && !!self && name === self;
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
 
+  if (!hostAllowed(req)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('zly naglowek Host');
+  }
+  // Zapytanie wygenerowane przez inna witryne - nie ma tu czego szukac.
+  if (req.headers['sec-fetch-site'] === 'cross-site') {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('zapytanie z obcej witryny');
+  }
+
   if (url.pathname === '/api/state') {
     const body = JSON.stringify(buildState());
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
     return res.end(body);
   }
 
   // hooki Claude Code melduja tu stan sesji
   if (url.pathname === '/api/hook' && req.method === 'POST') {
+    if (!originAllowed(req)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('obce zrodlo');
+    }
     let raw = '';
-    req.on('data', c => { raw += c; if (raw.length > 1e6) req.destroy(); });
+    req.setEncoding('utf8');   // bez tego wielobajtowy znak na styku porcji gubil ogonki
+    req.on('data', c => { raw += c; if (raw.length > 65536) req.destroy(); });
     req.on('end', () => {
       try {
         const h = JSON.parse(raw || '{}');
-        const id = h.session_id || 'unknown';
-        const ev = h.hook_event_name || 'unknown';
+        const id = str(h.session_id, 64) || 'unknown';
+        const ev = str(h.hook_event_name, 32) || 'unknown';
+        pruneAlerts();
         alerts.set(id, {
           state: ev === 'Notification' ? 'czeka' : ev === 'Stop' ? 'gotowe' : 'pracuje',
           event: ev,
-          cwd: h.cwd ? path.basename(h.cwd) : '',
-          message: h.message || '',
+          cwd: h.cwd ? path.basename(str(h.cwd, 260)) : '',
+          message: str(h.message, 200),
           at: Date.now(),
         });
       } catch {}
@@ -499,16 +629,27 @@ const server = http.createServer((req, res) => {
   }
 
   // statyki
-  let file = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-  const full = path.join(PUBLIC, file);
-  if (!full.startsWith(PUBLIC)) { res.writeHead(403); return res.end('nope'); }
-  fs.readFile(full, (err, data) => {
+  let name;
+  try { name = decodeURIComponent(url.pathname); } catch { name = null; }
+  if (name === null || name.indexOf('\0') !== -1) { res.writeHead(400); return res.end('400'); }
+  const full = path.resolve(PUBLIC, '.' + path.posix.normalize(name));
+  // Samo startsWith(PUBLIC) przepuszczalo katalog SIOSTRZANY o nazwie
+  // zaczynajacej sie tak samo (".../public-cokolwiek") - stad separator.
+  if (full !== PUBLIC && !full.startsWith(PUBLIC + path.sep)) {
+    res.writeHead(403); return res.end('nope');
+  }
+  const target = full === PUBLIC ? path.join(PUBLIC, 'index.html') : full;
+  fs.readFile(target, (err, data) => {
     if (err) { res.writeHead(404); return res.end('404'); }
-    const ext = path.extname(full);
+    const ext = path.extname(target);
     const type = ext === '.html' ? 'text/html; charset=utf-8'
       : ext === '.css' ? 'text/css; charset=utf-8'
       : ext === '.js' ? 'text/javascript; charset=utf-8' : 'application/octet-stream';
-    res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+    res.writeHead(200, {
+      'Content-Type': type,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.end(data);
   });
 });
@@ -568,11 +709,6 @@ server.on('error', (e) => {
   }
   process.exit(1);
 });
-
-// Domyslnie sluchamy TYLKO lokalnie - na porcie widac tytuly sesji
-// i zuzycie, a /api/hook przyjmuje POST-y bez uwierzytelnienia.
-// Dostep z sieci (np. tablet) swiadomie: PANEL_BIND=0.0.0.0
-const BIND = process.env.PANEL_BIND || '127.0.0.1';
 
 server.listen(PORT, BIND, () => {
   console.log('\n  lokalnie : http://127.0.0.1:' + PORT);
